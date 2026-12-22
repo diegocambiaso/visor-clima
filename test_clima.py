@@ -57,6 +57,29 @@ class TestFormatearClima(unittest.TestCase):
         self.assertIn("11.2 km/h", salida)
         self.assertIn("Parcialmente nublado", salida)
 
+    def test_formatear_clima_fahrenheit(self):
+        datos = {
+            "temperature_2m": 65.3,
+            "relative_humidity_2m": 55,
+            "wind_speed_10m": 9.4,
+            "weather_code": 0,
+        }
+        salida = clima.formatear_clima("Génova", datos, unidad="fahrenheit")
+
+        self.assertIn("65.3 °F", salida)
+        self.assertNotIn("°C", salida)
+
+    def test_formatear_clima_unidad_invalida_usa_celsius(self):
+        datos = {
+            "temperature_2m": 20.0,
+            "relative_humidity_2m": 50,
+            "wind_speed_10m": 5.0,
+            "weather_code": 1,
+        }
+        salida = clima.formatear_clima("Génova", datos, unidad="kelvin")
+
+        self.assertIn("20.0 °C", salida)
+
     def test_formatear_clima_datos_incompletos(self):
         with self.assertRaises(clima.ErrorClima):
             clima.formatear_clima("Génova", {"temperature_2m": 12.0})
@@ -83,6 +106,7 @@ class TestObtenerClima(unittest.TestCase):
             "https://api.open-meteo.com/v1/forecast"
             "?latitude=4.711&longitude=-74.0721"
             "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
+            "&temperature_unit=celsius"
         )
 
         with patch(
@@ -93,6 +117,30 @@ class TestObtenerClima(unittest.TestCase):
 
         self.assertEqual(resultado, current_esperado)
         mock_urlopen.assert_called_once_with(url_esperada, timeout=10)
+
+    def test_obtener_clima_con_fahrenheit_y_timeout(self):
+        current_esperado = {
+            "temperature_2m": 66.5,
+            "relative_humidity_2m": 58,
+            "weather_code": 2,
+            "wind_speed_10m": 7.5,
+        }
+        cuerpo = json.dumps({"current": current_esperado})
+        url_esperada = (
+            "https://api.open-meteo.com/v1/forecast"
+            "?latitude=4.711&longitude=-74.0721"
+            "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
+            "&temperature_unit=fahrenheit"
+        )
+
+        with patch(
+            "clima.urllib.request.urlopen",
+            return_value=_crear_respuesta_mock(cuerpo),
+        ) as mock_urlopen:
+            resultado = clima.obtener_clima(4.7110, -74.0721, timeout=5, unidad="fahrenheit")
+
+        self.assertEqual(resultado, current_esperado)
+        mock_urlopen.assert_called_once_with(url_esperada, timeout=5)
 
     def test_obtener_clima_error_de_red(self):
         with patch(
@@ -126,7 +174,7 @@ class TestObtenerClima(unittest.TestCase):
             503,
             "Service Unavailable",
             {},
-            None,
+            io.BytesIO(),
         )
         with patch("clima.urllib.request.urlopen", side_effect=error_http):
             with self.assertRaises(clima.ErrorClima) as contexto:
@@ -157,7 +205,7 @@ class TestObtenerClima(unittest.TestCase):
 
 
 class TestConfiguracionEnv(unittest.TestCase):
-    """Pruebas para la carga de variables desde .env y valores por defecto."""
+    """Pruebas para cargar_env, CLIMA_TIMEOUT y CLIMA_UNIDAD."""
 
     def test_cargar_env_lee_claves_ignora_vacias_y_comentarios(self):
         contenido = (
@@ -165,8 +213,8 @@ class TestConfiguracionEnv(unittest.TestCase):
             "# Comentario inicial\n"
             "  # Comentario con sangría\n"
             "LINEA_SIN_IGUAL\n"
-            '  CIUDAD_DEFECTO = "Bogota"  \n'
-            "API_TIMEOUT=15\n"
+            '  CLIMA_UNIDAD = "fahrenheit"  \n'
+            "CLIMA_TIMEOUT=15\n"
         )
         with tempfile.TemporaryDirectory() as tmpdir:
             ruta_env = Path(tmpdir) / ".env"
@@ -174,39 +222,53 @@ class TestConfiguracionEnv(unittest.TestCase):
 
             with patch.dict(os.environ, {}, clear=True):
                 clima.cargar_env(ruta_env)
-                self.assertEqual(os.environ.get("CIUDAD_DEFECTO"), "Bogota")
-                self.assertEqual(os.environ.get("API_TIMEOUT"), "15")
+                self.assertEqual(os.environ.get("CLIMA_UNIDAD"), "fahrenheit")
+                self.assertEqual(os.environ.get("CLIMA_TIMEOUT"), "15")
 
     def test_cargar_env_no_sobrescribe_variables_existentes(self):
-        contenido = "CIUDAD_DEFECTO=Bogota\nAPI_TIMEOUT=20\n"
+        contenido = "CLIMA_UNIDAD=fahrenheit\nCLIMA_TIMEOUT=20\n"
         with tempfile.TemporaryDirectory() as tmpdir:
             ruta_env = Path(tmpdir) / ".env"
             ruta_env.write_text(contenido, encoding="utf-8")
 
-            with patch.dict(os.environ, {"CIUDAD_DEFECTO": "Genoa"}, clear=True):
+            with patch.dict(os.environ, {"CLIMA_UNIDAD": "celsius"}, clear=True):
                 clima.cargar_env(ruta_env)
-                self.assertEqual(os.environ.get("CIUDAD_DEFECTO"), "Genoa")
-                self.assertEqual(os.environ.get("API_TIMEOUT"), "20")
+                self.assertEqual(os.environ.get("CLIMA_UNIDAD"), "celsius")
+                self.assertEqual(os.environ.get("CLIMA_TIMEOUT"), "20")
 
-    def test_valores_por_defecto_cuando_no_existe_env(self):
+    def test_cargar_env_archivo_inexistente_no_falla(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             ruta_inexistente = Path(tmpdir) / ".env"
-
             with patch.dict(os.environ, {}, clear=True):
-                self.assertEqual(
-                    clima.obtener_configuracion(ruta_inexistente),
-                    ("Genoa", 10),
-                )
+                clima.cargar_env(ruta_inexistente)
+                self.assertEqual(os.environ, {})
 
-    def test_api_timeout_invalido_usa_valor_por_defecto(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            ruta_inexistente = Path(tmpdir) / ".env"
+    def test_obtener_timeout_valido_y_valores_por_defecto(self):
+        casos = [
+            ({}, 10),
+            ({"CLIMA_TIMEOUT": "15"}, 15),
+            ({"CLIMA_TIMEOUT": "0"}, 10),
+            ({"CLIMA_TIMEOUT": "-3"}, 10),
+            ({"CLIMA_TIMEOUT": "3.5"}, 10),
+            ({"CLIMA_TIMEOUT": "abc"}, 10),
+        ]
+        for entorno, esperado in casos:
+            with self.subTest(entorno=entorno):
+                with patch.dict(os.environ, entorno, clear=True):
+                    self.assertEqual(clima.obtener_timeout(), esperado)
 
-            with patch.dict(os.environ, {"API_TIMEOUT": "invalido"}, clear=True):
-                self.assertEqual(
-                    clima.obtener_configuracion(ruta_inexistente),
-                    ("Genoa", 10),
-                )
+    def test_obtener_unidad_valida_y_valor_por_defecto(self):
+        casos = [
+            ({}, "celsius"),
+            ({"CLIMA_UNIDAD": "celsius"}, "celsius"),
+            ({"CLIMA_UNIDAD": "fahrenheit"}, "fahrenheit"),
+            ({"CLIMA_UNIDAD": "FAHRENHEIT"}, "fahrenheit"),
+            ({"CLIMA_UNIDAD": "kelvin"}, "celsius"),
+        ]
+        for entorno, esperado in casos:
+            with self.subTest(entorno=entorno):
+                with patch.dict(os.environ, entorno, clear=True):
+                    self.assertEqual(clima.obtener_unidad(), esperado)
 
     def test_main_usa_valores_por_defecto_sin_env(self):
         cuerpo = json.dumps(
@@ -223,6 +285,7 @@ class TestConfiguracionEnv(unittest.TestCase):
             "https://api.open-meteo.com/v1/forecast"
             "?latitude=44.4056&longitude=8.9463"
             "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
+            "&temperature_unit=celsius"
         )
         salida = io.StringIO()
 
@@ -238,12 +301,13 @@ class TestConfiguracionEnv(unittest.TestCase):
 
         mock_urlopen.assert_called_once_with(url_esperada, timeout=10)
         self.assertIn("Génova", salida.getvalue())
+        self.assertIn("°C", salida.getvalue())
 
     def test_main_usa_variables_de_env(self):
         cuerpo = json.dumps(
             {
                 "current": {
-                    "temperature_2m": 19.0,
+                    "temperature_2m": 66.2,
                     "relative_humidity_2m": 60,
                     "weather_code": 1,
                     "wind_speed_10m": 6.5,
@@ -254,12 +318,16 @@ class TestConfiguracionEnv(unittest.TestCase):
             "https://api.open-meteo.com/v1/forecast"
             "?latitude=4.711&longitude=-74.0721"
             "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
+            "&temperature_unit=fahrenheit"
         )
         salida = io.StringIO()
 
         with tempfile.TemporaryDirectory() as tmpdir:
             ruta_env = Path(tmpdir) / ".env"
-            ruta_env.write_text("CIUDAD_DEFECTO=Bogota\nAPI_TIMEOUT=5\n", encoding="utf-8")
+            ruta_env.write_text(
+                "CIUDAD_DEFECTO=Bogota\nCLIMA_TIMEOUT=5\nCLIMA_UNIDAD=fahrenheit\n",
+                encoding="utf-8",
+            )
             with patch.dict(os.environ, {}, clear=True):
                 with patch(
                     "clima.urllib.request.urlopen",
@@ -270,6 +338,7 @@ class TestConfiguracionEnv(unittest.TestCase):
 
         mock_urlopen.assert_called_once_with(url_esperada, timeout=5)
         self.assertIn("Bogotá", salida.getvalue())
+        self.assertIn("°F", salida.getvalue())
 
 
 if __name__ == "__main__":
