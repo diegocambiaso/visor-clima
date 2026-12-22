@@ -9,7 +9,11 @@ from pathlib import Path
 
 URL_API = "https://api.open-meteo.com/v1/forecast"
 TIMEOUT_SEGUNDOS = 10
-RUTA_ENV = Path(__file__).resolve().parent / ".env"
+UNIDAD_DEFECTO = "celsius"
+UNIDADES_TEMPERATURA = {
+    "celsius": "°C",
+    "fahrenheit": "°F",
+}
 CIUDAD_DEFECTO_PREDETERMINADA = "Genoa"
 CIUDADES = [
     ("Génova", 44.4056, 8.9463),
@@ -57,7 +61,7 @@ class ErrorClima(Exception):
     """Error controlado al consultar o procesar datos del clima."""
 
 
-def cargar_env(ruta=RUTA_ENV):
+def cargar_env(ruta=".env"):
     """Carga variables desde un archivo .env en os.environ sin sobrescribir las existentes."""
     archivo = Path(ruta)
     if not archivo.is_file():
@@ -81,25 +85,33 @@ def cargar_env(ruta=RUTA_ENV):
             os.environ.setdefault(clave, valor)
 
 
-def _parsear_timeout(valor):
-    """Convierte el valor de API_TIMEOUT a número positivo o usa el valor por defecto."""
+def obtener_timeout():
+    """Lee CLIMA_TIMEOUT (entero > 0) desde os.environ o devuelve el valor por defecto."""
+    valor = os.environ.get("CLIMA_TIMEOUT", "").strip()
     if not valor:
         return TIMEOUT_SEGUNDOS
     try:
-        timeout = float(valor)
+        timeout = int(valor)
     except ValueError:
         return TIMEOUT_SEGUNDOS
-    if timeout <= 0:
-        return TIMEOUT_SEGUNDOS
-    return int(timeout) if timeout.is_integer() else timeout
+    return timeout if timeout > 0 else TIMEOUT_SEGUNDOS
 
 
-def obtener_configuracion(ruta_env=RUTA_ENV):
-    """Carga .env y devuelve (ciudad_defecto, api_timeout)."""
-    cargar_env(ruta_env)
-    ciudad = os.environ.get("CIUDAD_DEFECTO", "").strip() or CIUDAD_DEFECTO_PREDETERMINADA
-    timeout = _parsear_timeout(os.environ.get("API_TIMEOUT", "").strip())
-    return ciudad, timeout
+def obtener_unidad():
+    """Lee CLIMA_UNIDAD (celsius o fahrenheit) desde os.environ o devuelve el valor por defecto."""
+    valor = os.environ.get("CLIMA_UNIDAD", "").strip().lower()
+    if valor in UNIDADES_TEMPERATURA:
+        return valor
+    return UNIDAD_DEFECTO
+
+
+def _normalizar_unidad(unidad):
+    """Normaliza la unidad de temperatura o devuelve UNIDAD_DEFECTO si no es válida."""
+    if isinstance(unidad, str):
+        valor = unidad.strip().lower()
+        if valor in UNIDADES_TEMPERATURA:
+            return valor
+    return UNIDAD_DEFECTO
 
 
 def resolver_ciudad(nombre_ciudad):
@@ -111,11 +123,13 @@ def resolver_ciudad(nombre_ciudad):
     return CATALOGO_CIUDADES[clave]
 
 
-def obtener_clima(latitud, longitud, timeout=TIMEOUT_SEGUNDOS):
+def obtener_clima(latitud, longitud, timeout=TIMEOUT_SEGUNDOS, unidad=UNIDAD_DEFECTO):
     """Obtiene la sección 'current' del clima desde Open-Meteo."""
+    unidad_valida = _normalizar_unidad(unidad)
     url = (
         f"{URL_API}?latitude={latitud}&longitude={longitud}"
         "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
+        f"&temperature_unit={unidad_valida}"
     )
 
     try:
@@ -152,7 +166,7 @@ def describir_codigo(codigo):
     return CODIGOS_WMO.get(codigo, f"Condición desconocida (código {codigo})")
 
 
-def formatear_clima(ciudad, datos):
+def formatear_clima(ciudad, datos, unidad=UNIDAD_DEFECTO):
     """Formatea los datos actuales del clima de una ciudad para consola."""
     campos = (
         "temperature_2m",
@@ -163,23 +177,27 @@ def formatear_clima(ciudad, datos):
     if not isinstance(datos, dict) or any(campo not in datos for campo in campos):
         raise ErrorClima("Faltan datos del clima en la respuesta de la API.")
 
+    simbolo = UNIDADES_TEMPERATURA[_normalizar_unidad(unidad)]
     descripcion = describir_codigo(datos["weather_code"])
     return (
         f"Clima en {ciudad}\n"
         f"  Condición:   {descripcion}\n"
-        f"  Temperatura: {datos['temperature_2m']} °C\n"
+        f"  Temperatura: {datos['temperature_2m']} {simbolo}\n"
         f"  Humedad:     {datos['relative_humidity_2m']} %\n"
         f"  Viento:      {datos['wind_speed_10m']} km/h"
     )
 
 
-def main(ruta_env=RUTA_ENV):
-    """Carga la configuración desde .env y muestra el clima de la ciudad por defecto."""
-    ciudad_defecto, api_timeout = obtener_configuracion(ruta_env)
+def main(ruta_env=".env"):
+    """Carga la configuración desde .env y muestra el clima actual."""
+    cargar_env(ruta_env)
+    timeout = obtener_timeout()
+    unidad = obtener_unidad()
+    ciudad_defecto = os.environ.get("CIUDAD_DEFECTO", "").strip() or CIUDAD_DEFECTO_PREDETERMINADA
     try:
         ciudad, latitud, longitud = resolver_ciudad(ciudad_defecto)
-        datos = obtener_clima(latitud, longitud, timeout=api_timeout)
-        print(formatear_clima(ciudad, datos))
+        datos = obtener_clima(latitud, longitud, timeout=timeout, unidad=unidad)
+        print(formatear_clima(ciudad, datos, unidad=unidad))
     except ErrorClima as error:
         print(f"No se pudo obtener el clima de {ciudad_defecto}: {error}")
 
