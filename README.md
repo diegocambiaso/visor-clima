@@ -24,8 +24,16 @@ Las variables ya definidas en el entorno del sistema tienen prioridad y no son s
 
 ## Ejecución
 
+Sin argumentos, mantiene el comportamiento por defecto:
+
 ```bash
 python clima.py
+```
+
+Para consultar el clima actual de cualquier ciudad mediante la API de geocodificación de Open-Meteo, usa la opción `--ciudad`:
+
+```bash
+python clima.py --ciudad "Madrid"
 ```
 
 ## Pruebas

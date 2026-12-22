@@ -176,6 +176,7 @@ class TestObtenerClima(unittest.TestCase):
             {},
             io.BytesIO(),
         )
+        self.addCleanup(error_http.close)
         with patch("clima.urllib.request.urlopen", side_effect=error_http):
             with self.assertRaises(clima.ErrorClima) as contexto:
                 clima.obtener_clima(44.4056, 8.9463)
@@ -297,7 +298,7 @@ class TestConfiguracionEnv(unittest.TestCase):
                     return_value=_crear_respuesta_mock(cuerpo),
                 ) as mock_urlopen:
                     with contextlib.redirect_stdout(salida):
-                        clima.main(ruta_inexistente)
+                        clima.main(ruta_inexistente, argv=[])
 
         mock_urlopen.assert_called_once_with(url_esperada, timeout=10)
         self.assertIn("Génova", salida.getvalue())
@@ -334,11 +335,182 @@ class TestConfiguracionEnv(unittest.TestCase):
                     return_value=_crear_respuesta_mock(cuerpo),
                 ) as mock_urlopen:
                     with contextlib.redirect_stdout(salida):
-                        clima.main(ruta_env)
+                        clima.main(ruta_env, argv=[])
 
         mock_urlopen.assert_called_once_with(url_esperada, timeout=5)
         self.assertIn("Bogotá", salida.getvalue())
         self.assertIn("°F", salida.getvalue())
+
+
+class TestGeocodificacionYCli(unittest.TestCase):
+    """Pruebas para parsear_argumentos, buscar_ciudad y la opción --ciudad."""
+
+    def test_parsear_argumentos_sin_ciudad(self):
+        args = clima.parsear_argumentos([])
+        self.assertIsNone(args.ciudad)
+
+    def test_parsear_argumentos_con_ciudad(self):
+        args = clima.parsear_argumentos(["--ciudad", "Madrid"])
+        self.assertEqual(args.ciudad, "Madrid")
+
+    def test_buscar_ciudad_respuesta_valida_codifica_url(self):
+        cuerpo = json.dumps(
+            {
+                "results": [
+                    {
+                        "name": "Buenos Aires",
+                        "country": "Argentina",
+                        "latitude": -34.61315,
+                        "longitude": -58.37723,
+                    }
+                ]
+            }
+        )
+        url_esperada = (
+            "https://geocoding-api.open-meteo.com/v1/search"
+            "?name=Buenos+Aires&count=1&language=es"
+        )
+
+        with patch(
+            "clima.urllib.request.urlopen",
+            return_value=_crear_respuesta_mock(cuerpo),
+        ) as mock_urlopen:
+            resultado = clima.buscar_ciudad("Buenos Aires")
+
+        self.assertEqual(resultado, ("Buenos Aires, Argentina", -34.61315, -58.37723))
+        mock_urlopen.assert_called_once_with(url_esperada, timeout=10)
+
+    def test_buscar_ciudad_con_tildes_codifica_url(self):
+        cuerpo = json.dumps(
+            {
+                "results": [
+                    {
+                        "name": "Bogotá",
+                        "country": "Colombia",
+                        "latitude": 4.60971,
+                        "longitude": -74.08175,
+                    }
+                ]
+            }
+        )
+
+        with patch(
+            "clima.urllib.request.urlopen",
+            return_value=_crear_respuesta_mock(cuerpo),
+        ) as mock_urlopen:
+            clima.buscar_ciudad("Bogotá")
+
+        url_llamada = mock_urlopen.call_args.args[0]
+        self.assertIn("name=Bogot%C3%A1", url_llamada)
+
+    def test_buscar_ciudad_no_encontrada(self):
+        casos = [
+            ("sin results", json.dumps({"generationtime_ms": 0.1})),
+            ("results vacío", json.dumps({"results": []})),
+        ]
+        for nombre_caso, cuerpo in casos:
+            with self.subTest(caso=nombre_caso):
+                with patch(
+                    "clima.urllib.request.urlopen",
+                    return_value=_crear_respuesta_mock(cuerpo),
+                ):
+                    with self.assertRaises(clima.ErrorClima) as contexto:
+                        clima.buscar_ciudad("CiudadInexistente")
+
+                self.assertIn("No se encontró la ciudad", str(contexto.exception))
+
+    def test_buscar_ciudad_nombre_vacio(self):
+        with self.assertRaises(clima.ErrorClima):
+            clima.buscar_ciudad("   ")
+
+    def test_buscar_ciudad_error_de_red(self):
+        with patch(
+            "clima.urllib.request.urlopen",
+            side_effect=urllib.error.URLError("fallo DNS"),
+        ):
+            with self.assertRaises(clima.ErrorClima) as contexto:
+                clima.buscar_ciudad("Madrid")
+
+        self.assertIn("Error de red", str(contexto.exception))
+
+    def test_main_con_ciudad_muestra_clima(self):
+        respuesta_geo = _crear_respuesta_mock(
+            json.dumps(
+                {
+                    "results": [
+                        {
+                            "name": "Madrid",
+                            "country": "España",
+                            "latitude": 40.4165,
+                            "longitude": -3.70256,
+                        }
+                    ]
+                }
+            )
+        )
+        respuesta_clima = _crear_respuesta_mock(
+            json.dumps(
+                {
+                    "current": {
+                        "temperature_2m": 15.2,
+                        "relative_humidity_2m": 45,
+                        "weather_code": 0,
+                        "wind_speed_10m": 10.5,
+                    }
+                }
+            )
+        )
+        salida = io.StringIO()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ruta_inexistente = Path(tmpdir) / ".env"
+            with patch.dict(os.environ, {}, clear=True):
+                with patch(
+                    "clima.urllib.request.urlopen",
+                    side_effect=[respuesta_geo, respuesta_clima],
+                ) as mock_urlopen:
+                    with contextlib.redirect_stdout(salida):
+                        clima.main(ruta_inexistente, argv=["--ciudad", "Madrid"])
+
+        self.assertEqual(mock_urlopen.call_count, 2)
+        self.assertEqual(
+            mock_urlopen.call_args_list[0].args[0],
+            "https://geocoding-api.open-meteo.com/v1/search?name=Madrid&count=1&language=es",
+        )
+        self.assertEqual(
+            mock_urlopen.call_args_list[1].args[0],
+            "https://api.open-meteo.com/v1/forecast"
+            "?latitude=40.4165&longitude=-3.70256"
+            "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
+            "&temperature_unit=celsius",
+        )
+        texto = salida.getvalue()
+        self.assertIn("Madrid, España", texto)
+        self.assertIn("15.2 °C", texto)
+        self.assertIn("45 %", texto)
+        self.assertIn("10.5 km/h", texto)
+        self.assertIn("Despejado", texto)
+
+    def test_main_con_ciudad_no_encontrada_sin_traza(self):
+        respuesta_geo = _crear_respuesta_mock(json.dumps({"results": []}))
+        salida = io.StringIO()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ruta_inexistente = Path(tmpdir) / ".env"
+            with patch.dict(os.environ, {}, clear=True):
+                with patch(
+                    "clima.urllib.request.urlopen",
+                    return_value=respuesta_geo,
+                ):
+                    with contextlib.redirect_stdout(salida):
+                        clima.main(
+                            ruta_inexistente,
+                            argv=["--ciudad", "CiudadInexistente"],
+                        )
+
+        texto = salida.getvalue()
+        self.assertIn("No se encontró la ciudad", texto)
+        self.assertNotIn("Traceback", texto)
 
 
 if __name__ == "__main__":

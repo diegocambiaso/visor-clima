@@ -1,13 +1,16 @@
 """Consulta el clima actual de Génova y Bogotá desde la API pública de Open-Meteo."""
 
+import argparse
 import json
 import os
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 URL_API = "https://api.open-meteo.com/v1/forecast"
+URL_GEOCODING = "https://geocoding-api.open-meteo.com/v1/search"
 TIMEOUT_SEGUNDOS = 10
 UNIDAD_DEFECTO = "celsius"
 UNIDADES_TEMPERATURA = {
@@ -123,15 +126,8 @@ def resolver_ciudad(nombre_ciudad):
     return CATALOGO_CIUDADES[clave]
 
 
-def obtener_clima(latitud, longitud, timeout=TIMEOUT_SEGUNDOS, unidad=UNIDAD_DEFECTO):
-    """Obtiene la sección 'current' del clima desde Open-Meteo."""
-    unidad_valida = _normalizar_unidad(unidad)
-    url = (
-        f"{URL_API}?latitude={latitud}&longitude={longitud}"
-        "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
-        f"&temperature_unit={unidad_valida}"
-    )
-
+def _consultar_json(url, timeout=TIMEOUT_SEGUNDOS):
+    """Realiza una petición HTTP GET y devuelve el cuerpo JSON como diccionario."""
     try:
         with urllib.request.urlopen(url, timeout=timeout) as respuesta:
             if respuesta.status != 200:
@@ -155,7 +151,51 @@ def obtener_clima(latitud, longitud, timeout=TIMEOUT_SEGUNDOS, unidad=UNIDAD_DEF
     except json.JSONDecodeError:
         raise ErrorClima("La respuesta de la API no es un JSON válido.") from None
 
-    if not isinstance(datos, dict) or not isinstance(datos.get("current"), dict):
+    if not isinstance(datos, dict):
+        raise ErrorClima("La respuesta de la API no es un JSON válido.")
+
+    return datos
+
+
+def buscar_ciudad(nombre_ciudad, timeout=TIMEOUT_SEGUNDOS):
+    """Busca coordenadas de una ciudad en la API de geocodificación de Open-Meteo."""
+    nombre = nombre_ciudad.strip()
+    if not nombre:
+        raise ErrorClima("Debes indicar un nombre de ciudad válido.")
+
+    parametros = urllib.parse.urlencode({"name": nombre, "count": 1, "language": "es"})
+    url = f"{URL_GEOCODING}?{parametros}"
+    datos = _consultar_json(url, timeout=timeout)
+
+    resultados = datos.get("results")
+    if not isinstance(resultados, list) or not resultados:
+        raise ErrorClima(f"No se encontró la ciudad '{nombre}'.")
+
+    ubicacion = resultados[0]
+    if (
+        not isinstance(ubicacion, dict)
+        or "latitude" not in ubicacion
+        or "longitude" not in ubicacion
+    ):
+        raise ErrorClima(f"No se encontró la ciudad '{nombre}'.")
+
+    nombre_encontrado = ubicacion.get("name") or nombre
+    pais = ubicacion.get("country")
+    etiqueta = f"{nombre_encontrado}, {pais}" if pais else nombre_encontrado
+    return etiqueta, ubicacion["latitude"], ubicacion["longitude"]
+
+
+def obtener_clima(latitud, longitud, timeout=TIMEOUT_SEGUNDOS, unidad=UNIDAD_DEFECTO):
+    """Obtiene la sección 'current' del clima desde Open-Meteo."""
+    unidad_valida = _normalizar_unidad(unidad)
+    url = (
+        f"{URL_API}?latitude={latitud}&longitude={longitud}"
+        "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
+        f"&temperature_unit={unidad_valida}"
+    )
+
+    datos = _consultar_json(url, timeout=timeout)
+    if not isinstance(datos.get("current"), dict):
         raise ErrorClima("La respuesta de la API no contiene la sección 'current'.")
 
     return datos["current"]
@@ -188,11 +228,34 @@ def formatear_clima(ciudad, datos, unidad=UNIDAD_DEFECTO):
     )
 
 
-def main(ruta_env=".env"):
+def parsear_argumentos(argv=None):
+    """Analiza los argumentos de línea de comandos."""
+    parser = argparse.ArgumentParser(
+        description="Consulta el clima actual usando la API pública de Open-Meteo."
+    )
+    parser.add_argument(
+        "--ciudad",
+        help="Nombre de la ciudad a consultar mediante geocodificación de Open-Meteo.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(ruta_env=".env", argv=None):
     """Carga la configuración desde .env y muestra el clima actual."""
+    args = parsear_argumentos(argv)
     cargar_env(ruta_env)
     timeout = obtener_timeout()
     unidad = obtener_unidad()
+
+    if args.ciudad is not None:
+        try:
+            ciudad, latitud, longitud = buscar_ciudad(args.ciudad, timeout=timeout)
+            datos = obtener_clima(latitud, longitud, timeout=timeout, unidad=unidad)
+            print(formatear_clima(ciudad, datos, unidad=unidad))
+        except ErrorClima as error:
+            print(f"No se pudo obtener el clima de {args.ciudad}: {error}")
+        return
+
     ciudad_defecto = os.environ.get("CIUDAD_DEFECTO", "").strip() or CIUDAD_DEFECTO_PREDETERMINADA
     try:
         ciudad, latitud, longitud = resolver_ciudad(ciudad_defecto)
