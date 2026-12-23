@@ -80,6 +80,22 @@ Endpoints disponibles:
 - `GET /clima?ciudad=Madrid`: consulta esa ciudad mediante geocodificación, la guarda en SQLite y devuelve HTTP `404` si no existe.
 - `GET /historial`: devuelve las últimas consultas guardadas (acepta `?limite=5`, entero positivo; por defecto `10`).
 
+## Docker
+
+Construye la imagen Docker:
+
+```bash
+docker build -t visor-clima .
+```
+
+Ejecuta el contenedor exponiendo el puerto `8000`:
+
+```bash
+docker run --rm -p 8000:8000 visor-clima
+```
+
+La API quedará disponible en `http://127.0.0.1:8000/` y su documentación interactiva en `http://127.0.0.1:8000/docs`.
+
 ## Pruebas
 
 ```bash

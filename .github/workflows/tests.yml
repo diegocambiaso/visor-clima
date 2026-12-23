@@ -23,3 +23,26 @@ jobs:
 
       - name: Ejecutar pruebas unitarias
         run: python -m unittest -v
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar el código del repositorio
+        uses: actions/checkout@v4
+
+      - name: Construir imagen Docker
+        run: docker build -t visor-clima .
+
+      - name: Iniciar contenedor en segundo plano
+        run: docker run -d --name visor-clima-test -p 8000:8000 visor-clima
+
+      - name: Verificar respuesta de la API
+        run: |
+          sleep 3
+          respuesta=$(curl -fsS http://127.0.0.1:8000/)
+          echo "$respuesta"
+          echo "$respuesta" | grep -q "visor-clima"
+
+      - name: Detener y eliminar contenedor
+        if: always()
+        run: docker rm -f visor-clima-test || true
