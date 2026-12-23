@@ -69,6 +69,10 @@ class ErrorClima(Exception):
     """Error controlado al consultar o procesar datos del clima."""
 
 
+class CiudadNoEncontradaError(ErrorClima):
+    """Error cuando la geocodificación no encuentra la ciudad solicitada."""
+
+
 def cargar_env(ruta=".env"):
     """Carga variables desde un archivo .env en os.environ sin sobrescribir las existentes."""
     archivo = Path(ruta)
@@ -312,7 +316,7 @@ def buscar_ciudad(nombre_ciudad, timeout=TIMEOUT_SEGUNDOS):
 
     resultados = datos.get("results")
     if not isinstance(resultados, list) or not resultados:
-        raise ErrorClima(f"No se encontró la ciudad '{nombre}'.")
+        raise CiudadNoEncontradaError(f"No se encontró la ciudad '{nombre}'.")
 
     ubicacion = resultados[0]
     if (
@@ -320,7 +324,7 @@ def buscar_ciudad(nombre_ciudad, timeout=TIMEOUT_SEGUNDOS):
         or "latitude" not in ubicacion
         or "longitude" not in ubicacion
     ):
-        raise ErrorClima(f"No se encontró la ciudad '{nombre}'.")
+        raise CiudadNoEncontradaError(f"No se encontró la ciudad '{nombre}'.")
 
     nombre_encontrado = ubicacion.get("name") or nombre
     pais = ubicacion.get("country")
