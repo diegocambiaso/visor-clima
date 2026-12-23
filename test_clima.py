@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 import urllib.error
@@ -292,7 +293,8 @@ class TestConfiguracionEnv(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             ruta_inexistente = Path(tmpdir) / ".env"
-            with patch.dict(os.environ, {}, clear=True):
+            ruta_db = str(Path(tmpdir) / "test.db")
+            with patch.dict(os.environ, {"CLIMA_DB": ruta_db}, clear=True):
                 with patch(
                     "clima.urllib.request.urlopen",
                     return_value=_crear_respuesta_mock(cuerpo),
@@ -325,11 +327,12 @@ class TestConfiguracionEnv(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             ruta_env = Path(tmpdir) / ".env"
+            ruta_db = str(Path(tmpdir) / "test.db")
             ruta_env.write_text(
                 "CIUDAD_DEFECTO=Bogota\nCLIMA_TIMEOUT=5\nCLIMA_UNIDAD=fahrenheit\n",
                 encoding="utf-8",
             )
-            with patch.dict(os.environ, {}, clear=True):
+            with patch.dict(os.environ, {"CLIMA_DB": ruta_db}, clear=True):
                 with patch(
                     "clima.urllib.request.urlopen",
                     return_value=_crear_respuesta_mock(cuerpo),
@@ -464,7 +467,8 @@ class TestGeocodificacionYCli(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             ruta_inexistente = Path(tmpdir) / ".env"
-            with patch.dict(os.environ, {}, clear=True):
+            ruta_db = str(Path(tmpdir) / "test.db")
+            with patch.dict(os.environ, {"CLIMA_DB": ruta_db}, clear=True):
                 with patch(
                     "clima.urllib.request.urlopen",
                     side_effect=[respuesta_geo, respuesta_clima],
@@ -497,7 +501,8 @@ class TestGeocodificacionYCli(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             ruta_inexistente = Path(tmpdir) / ".env"
-            with patch.dict(os.environ, {}, clear=True):
+            ruta_db = str(Path(tmpdir) / "test.db")
+            with patch.dict(os.environ, {"CLIMA_DB": ruta_db}, clear=True):
                 with patch(
                     "clima.urllib.request.urlopen",
                     return_value=respuesta_geo,
@@ -511,6 +516,251 @@ class TestGeocodificacionYCli(unittest.TestCase):
         texto = salida.getvalue()
         self.assertIn("No se encontró la ciudad", texto)
         self.assertNotIn("Traceback", texto)
+
+
+class TestHistorialSQLite(unittest.TestCase):
+    """Pruebas para persistencia en SQLite y opciones --historial / --limite."""
+
+    def test_obtener_ruta_db_defecto_y_personalizada(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(clima.obtener_ruta_db(), "visor_clima.db")
+
+        with patch.dict(os.environ, {"CLIMA_DB": "datos/mi_clima.db"}, clear=True):
+            self.assertEqual(clima.obtener_ruta_db(), "datos/mi_clima.db")
+
+    def test_inicializar_db_crea_tabla_con_columnas_esperadas(self):
+        conexion = sqlite3.connect(":memory:")
+        self.addCleanup(conexion.close)
+
+        clima.inicializar_db(conexion)
+        columnas = [
+            fila[1] for fila in conexion.execute("PRAGMA table_info(consultas)").fetchall()
+        ]
+        self.assertEqual(
+            columnas,
+            [
+                "id",
+                "fecha_utc",
+                "ciudad",
+                "temperatura",
+                "unidad",
+                "humedad",
+                "viento",
+                "condicion",
+            ],
+        )
+
+    def test_guardar_y_obtener_historial_en_memoria_respeta_orden_y_limite(self):
+        conexion = sqlite3.connect(":memory:")
+        self.addCleanup(conexion.close)
+
+        clima.guardar_consulta(
+            conexion,
+            "Génova",
+            {
+                "temperature_2m": 12.0,
+                "relative_humidity_2m": 75,
+                "wind_speed_10m": 5.0,
+                "weather_code": 3,
+            },
+            unidad="celsius",
+        )
+        clima.guardar_consulta(
+            conexion,
+            "Bogotá",
+            {
+                "temperature_2m": 64.4,
+                "relative_humidity_2m": 60,
+                "wind_speed_10m": 8.0,
+                "weather_code": 0,
+            },
+            unidad="fahrenheit",
+        )
+        clima.guardar_consulta(
+            conexion,
+            "Madrid, España",
+            {
+                "temperature_2m": 18.5,
+                "relative_humidity_2m": 40,
+                "wind_speed_10m": 10.2,
+                "weather_code": 1,
+            },
+            unidad="celsius",
+        )
+
+        registros = clima.obtener_historial(conexion, limite=2)
+        self.assertEqual(len(registros), 2)
+        self.assertEqual([r["ciudad"] for r in registros], ["Madrid, España", "Bogotá"])
+        self.assertEqual(registros[0]["temperatura"], 18.5)
+        self.assertEqual(registros[0]["unidad"], "celsius")
+        self.assertEqual(registros[0]["humedad"], 40)
+        self.assertEqual(registros[0]["viento"], 10.2)
+        self.assertEqual(registros[0]["condicion"], "Mayormente despejado")
+        self.assertTrue(registros[0]["fecha_utc"].endswith("Z"))
+        self.assertEqual(registros[1]["unidad"], "fahrenheit")
+
+    def test_guardar_consulta_parametrizada_previene_inyeccion_sql(self):
+        conexion = sqlite3.connect(":memory:")
+        self.addCleanup(conexion.close)
+
+        ciudad_maliciosa = "Madrid'); DROP TABLE consultas; --"
+        clima.guardar_consulta(
+            conexion,
+            ciudad_maliciosa,
+            {
+                "temperature_2m": 20.0,
+                "relative_humidity_2m": 50,
+                "wind_speed_10m": 6.0,
+                "weather_code": 0,
+            },
+        )
+
+        registros = clima.obtener_historial(conexion)
+        self.assertEqual(len(registros), 1)
+        self.assertEqual(registros[0]["ciudad"], ciudad_maliciosa)
+
+    def test_obtener_historial_limite_invalido(self):
+        conexion = sqlite3.connect(":memory:")
+        self.addCleanup(conexion.close)
+
+        for limite in (0, -5):
+            with self.subTest(limite=limite):
+                with self.assertRaises(clima.ErrorClima):
+                    clima.obtener_historial(conexion, limite=limite)
+
+    def test_formatear_historial_vacio_y_con_registros(self):
+        self.assertEqual(
+            clima.formatear_historial([]),
+            "No hay consultas registradas en el historial.",
+        )
+
+        salida = clima.formatear_historial(
+            [
+                {
+                    "id": 1,
+                    "fecha_utc": "2026-12-23T10:00:00Z",
+                    "ciudad": "Génova",
+                    "temperatura": 14.2,
+                    "unidad": "celsius",
+                    "humedad": 70,
+                    "viento": 6.5,
+                    "condicion": "Nublado",
+                },
+                {
+                    "id": 2,
+                    "fecha_utc": "2026-12-23T10:05:00Z",
+                    "ciudad": "Bogotá",
+                    "temperatura": 62.6,
+                    "unidad": "fahrenheit",
+                    "humedad": 55,
+                    "viento": 9.1,
+                    "condicion": "Despejado",
+                },
+            ]
+        )
+        self.assertIn("Historial de consultas", salida)
+        self.assertIn("14.2 °C", salida)
+        self.assertIn("62.6 °F", salida)
+        self.assertIn("Nublado", salida)
+        self.assertIn("Despejado", salida)
+
+    def test_parsear_argumentos_historial_y_limite(self):
+        args_defecto = clima.parsear_argumentos([])
+        self.assertFalse(args_defecto.historial)
+        self.assertEqual(args_defecto.limite, 10)
+
+        args = clima.parsear_argumentos(["--historial", "--limite", "3"])
+        self.assertTrue(args.historial)
+        self.assertEqual(args.limite, 3)
+
+    def test_main_guarda_y_muestra_historial_en_modo_normal_y_ciudad(self):
+        resp_normal = _crear_respuesta_mock(
+            json.dumps(
+                {
+                    "current": {
+                        "temperature_2m": 15.0,
+                        "relative_humidity_2m": 68,
+                        "weather_code": 3,
+                        "wind_speed_10m": 7.0,
+                    }
+                }
+            )
+        )
+        resp_geo = _crear_respuesta_mock(
+            json.dumps(
+                {
+                    "results": [
+                        {
+                            "name": "Madrid",
+                            "country": "España",
+                            "latitude": 40.4165,
+                            "longitude": -3.70256,
+                        }
+                    ]
+                }
+            )
+        )
+        resp_madrid = _crear_respuesta_mock(
+            json.dumps(
+                {
+                    "current": {
+                        "temperature_2m": 11.4,
+                        "relative_humidity_2m": 52,
+                        "weather_code": 0,
+                        "wind_speed_10m": 4.5,
+                    }
+                }
+            )
+        )
+        resp_geo_vacia = _crear_respuesta_mock(json.dumps({"results": []}))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ruta_env = Path(tmpdir) / ".env"
+            ruta_db = str(Path(tmpdir) / "historial.db")
+
+            with patch.dict(os.environ, {"CLIMA_DB": ruta_db}, clear=True):
+                with patch("clima.urllib.request.urlopen", return_value=resp_normal):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        clima.main(ruta_env, argv=[])
+
+                with patch(
+                    "clima.urllib.request.urlopen",
+                    side_effect=[resp_geo, resp_madrid],
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        clima.main(ruta_env, argv=["--ciudad", "Madrid"])
+
+                with patch("clima.urllib.request.urlopen", return_value=resp_geo_vacia):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        clima.main(ruta_env, argv=["--ciudad", "NoExiste"])
+
+                salida_uno = io.StringIO()
+                with contextlib.redirect_stdout(salida_uno):
+                    clima.main(ruta_env, argv=["--historial", "--limite", "1"])
+
+                texto_uno = salida_uno.getvalue()
+                self.assertIn("Madrid, España", texto_uno)
+                self.assertNotIn("Génova", texto_uno)
+
+                salida_todos = io.StringIO()
+                with contextlib.redirect_stdout(salida_todos):
+                    clima.main(ruta_env, argv=["--historial"])
+
+                texto_todos = salida_todos.getvalue()
+                self.assertIn("Madrid, España", texto_todos)
+                self.assertIn("Génova", texto_todos)
+                self.assertNotIn("NoExiste", texto_todos)
+
+    def test_main_historial_sin_registros(self):
+        salida = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ruta_env = Path(tmpdir) / ".env"
+            ruta_db = str(Path(tmpdir) / "vacio.db")
+            with patch.dict(os.environ, {"CLIMA_DB": ruta_db}, clear=True):
+                with contextlib.redirect_stdout(salida):
+                    clima.main(ruta_env, argv=["--historial"])
+
+        self.assertIn("No hay consultas registradas en el historial.", salida.getvalue())
 
 
 if __name__ == "__main__":

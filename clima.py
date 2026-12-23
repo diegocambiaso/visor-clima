@@ -1,12 +1,15 @@
 """Consulta el clima actual de Génova y Bogotá desde la API pública de Open-Meteo."""
 
 import argparse
+import contextlib
 import json
 import os
+import sqlite3
 import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 URL_API = "https://api.open-meteo.com/v1/forecast"
@@ -17,6 +20,8 @@ UNIDADES_TEMPERATURA = {
     "celsius": "°C",
     "fahrenheit": "°F",
 }
+DB_DEFECTO = "visor_clima.db"
+LIMITE_HISTORIAL_DEFECTO = 10
 CIUDAD_DEFECTO_PREDETERMINADA = "Genoa"
 CIUDADES = [
     ("Génova", 44.4056, 8.9463),
@@ -106,6 +111,144 @@ def obtener_unidad():
     if valor in UNIDADES_TEMPERATURA:
         return valor
     return UNIDAD_DEFECTO
+
+
+def obtener_ruta_db():
+    """Lee CLIMA_DB desde os.environ o devuelve la ruta SQLite por defecto."""
+    return os.environ.get("CLIMA_DB", "").strip() or DB_DEFECTO
+
+
+@contextlib.contextmanager
+def _abrir_conexion(ruta_o_conexion):
+    """Provee una conexión SQLite con commit automático, cerrándola solo si se abrió aquí."""
+    if isinstance(ruta_o_conexion, sqlite3.Connection):
+        with ruta_o_conexion:
+            yield ruta_o_conexion
+        return
+
+    ruta_str = str(ruta_o_conexion)
+    if ruta_str != ":memory:":
+        Path(ruta_str).parent.mkdir(parents=True, exist_ok=True)
+
+    conexion = sqlite3.connect(ruta_str)
+    with contextlib.closing(conexion):
+        with conexion:
+            yield conexion
+
+
+def _crear_tabla_consultas(conexion):
+    """Crea la tabla consultas si aún no existe."""
+    conexion.execute(
+        """
+        CREATE TABLE IF NOT EXISTS consultas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fecha_utc TEXT NOT NULL,
+            ciudad TEXT NOT NULL,
+            temperatura REAL NOT NULL,
+            unidad TEXT NOT NULL,
+            humedad REAL NOT NULL,
+            viento REAL NOT NULL,
+            condicion TEXT NOT NULL
+        )
+        """
+    )
+
+
+def inicializar_db(ruta_o_conexion=DB_DEFECTO):
+    """Inicializa la base de datos SQLite y la tabla consultas."""
+    try:
+        with _abrir_conexion(ruta_o_conexion) as conexion:
+            _crear_tabla_consultas(conexion)
+    except sqlite3.Error as exc:
+        raise ErrorClima(f"Error al inicializar la base de datos: {exc}") from None
+
+
+def guardar_consulta(ruta_o_conexion, ciudad, datos, unidad=UNIDAD_DEFECTO):
+    """Guarda una consulta de clima exitosa usando parámetros enlazados."""
+    campos = (
+        "temperature_2m",
+        "relative_humidity_2m",
+        "wind_speed_10m",
+        "weather_code",
+    )
+    if not isinstance(datos, dict) or any(campo not in datos for campo in campos):
+        raise ErrorClima("Faltan datos del clima para guardar en el historial.")
+
+    fecha_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    unidad_valida = _normalizar_unidad(unidad)
+    condicion = describir_codigo(datos["weather_code"])
+
+    try:
+        with _abrir_conexion(ruta_o_conexion) as conexion:
+            _crear_tabla_consultas(conexion)
+            conexion.execute(
+                """
+                INSERT INTO consultas (
+                    fecha_utc, ciudad, temperatura, unidad, humedad, viento, condicion
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    fecha_utc,
+                    ciudad,
+                    datos["temperature_2m"],
+                    unidad_valida,
+                    datos["relative_humidity_2m"],
+                    datos["wind_speed_10m"],
+                    condicion,
+                ),
+            )
+    except sqlite3.Error as exc:
+        raise ErrorClima(f"Error al guardar la consulta en la base de datos: {exc}") from None
+
+
+def obtener_historial(ruta_o_conexion, limite=LIMITE_HISTORIAL_DEFECTO):
+    """Obtiene las últimas consultas guardadas ordenadas de la más reciente a la más antigua."""
+    if not isinstance(limite, int) or isinstance(limite, bool) or limite <= 0:
+        raise ErrorClima("El límite del historial debe ser un entero mayor a 0.")
+
+    try:
+        with _abrir_conexion(ruta_o_conexion) as conexion:
+            _crear_tabla_consultas(conexion)
+            cursor = conexion.execute(
+                """
+                SELECT id, fecha_utc, ciudad, temperatura, unidad, humedad, viento, condicion
+                FROM consultas
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limite,),
+            )
+            filas = cursor.fetchall()
+    except sqlite3.Error as exc:
+        raise ErrorClima(f"Error al leer el historial de la base de datos: {exc}") from None
+
+    columnas = (
+        "id",
+        "fecha_utc",
+        "ciudad",
+        "temperatura",
+        "unidad",
+        "humedad",
+        "viento",
+        "condicion",
+    )
+    return [dict(zip(columnas, fila)) for fila in filas]
+
+
+def formatear_historial(registros):
+    """Formatea una lista de registros del historial para consola."""
+    if not registros:
+        return "No hay consultas registradas en el historial."
+
+    lineas = ["Historial de consultas"]
+    for registro in registros:
+        simbolo = UNIDADES_TEMPERATURA[_normalizar_unidad(registro["unidad"])]
+        lineas.append(
+            f"  #{registro['id']} | {registro['fecha_utc']} | {registro['ciudad']} | "
+            f"{registro['temperatura']} {simbolo} | {registro['humedad']} % | "
+            f"{registro['viento']} km/h | {registro['condicion']}"
+        )
+    return "\n".join(lineas)
 
 
 def _normalizar_unidad(unidad):
@@ -237,13 +380,34 @@ def parsear_argumentos(argv=None):
         "--ciudad",
         help="Nombre de la ciudad a consultar mediante geocodificación de Open-Meteo.",
     )
+    parser.add_argument(
+        "--historial",
+        action="store_true",
+        help="Muestra las últimas consultas guardadas en el historial.",
+    )
+    parser.add_argument(
+        "--limite",
+        type=int,
+        default=LIMITE_HISTORIAL_DEFECTO,
+        help="Cantidad máxima de consultas a mostrar con --historial (por defecto: 10).",
+    )
     return parser.parse_args(argv)
 
 
 def main(ruta_env=".env", argv=None):
-    """Carga la configuración desde .env y muestra el clima actual."""
+    """Carga la configuración desde .env y muestra el clima actual o el historial."""
     args = parsear_argumentos(argv)
     cargar_env(ruta_env)
+    ruta_db = obtener_ruta_db()
+
+    if args.historial:
+        try:
+            registros = obtener_historial(ruta_db, limite=args.limite)
+            print(formatear_historial(registros))
+        except ErrorClima as error:
+            print(f"No se pudo consultar el historial: {error}")
+        return
+
     timeout = obtener_timeout()
     unidad = obtener_unidad()
 
@@ -251,7 +415,9 @@ def main(ruta_env=".env", argv=None):
         try:
             ciudad, latitud, longitud = buscar_ciudad(args.ciudad, timeout=timeout)
             datos = obtener_clima(latitud, longitud, timeout=timeout, unidad=unidad)
-            print(formatear_clima(ciudad, datos, unidad=unidad))
+            salida = formatear_clima(ciudad, datos, unidad=unidad)
+            guardar_consulta(ruta_db, ciudad, datos, unidad=unidad)
+            print(salida)
         except ErrorClima as error:
             print(f"No se pudo obtener el clima de {args.ciudad}: {error}")
         return
@@ -260,7 +426,9 @@ def main(ruta_env=".env", argv=None):
     try:
         ciudad, latitud, longitud = resolver_ciudad(ciudad_defecto)
         datos = obtener_clima(latitud, longitud, timeout=timeout, unidad=unidad)
-        print(formatear_clima(ciudad, datos, unidad=unidad))
+        salida = formatear_clima(ciudad, datos, unidad=unidad)
+        guardar_consulta(ruta_db, ciudad, datos, unidad=unidad)
+        print(salida)
     except ErrorClima as error:
         print(f"No se pudo obtener el clima de {ciudad_defecto}: {error}")
 
