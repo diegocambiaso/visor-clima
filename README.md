@@ -19,6 +19,7 @@ Variables disponibles:
 
 - `CLIMA_TIMEOUT`: tiempo máximo de espera en segundos para la petición HTTP (entero mayor a `0`; por defecto `10`).
 - `CLIMA_UNIDAD`: unidad de temperatura enviada a Open-Meteo y mostrada en consola (`celsius` o `fahrenheit`; por defecto `celsius`).
+- `CLIMA_DB`: ruta del archivo SQLite donde se guarda el historial de consultas (por defecto `visor_clima.db`).
 
 Las variables ya definidas en el entorno del sistema tienen prioridad y no son sobrescritas por `.env`.
 
@@ -34,6 +35,13 @@ Para consultar el clima actual de cualquier ciudad mediante la API de geocodific
 
 ```bash
 python clima.py --ciudad "Madrid"
+```
+
+Para consultar el historial de consultas guardadas en SQLite:
+
+```bash
+python clima.py --historial
+python clima.py --historial --limite 5
 ```
 
 ## Pruebas
